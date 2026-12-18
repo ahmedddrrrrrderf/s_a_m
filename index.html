@@ -1,0 +1,944 @@
+(() => {
+  const QS = window.TOC_QUESTIONS;
+  const $ = (id) => document.getElementById(id);
+
+  const state = {
+    qIndex: -1,
+    tab: 'cover',
+    subAlt: false, // للتبديل بين DFA(1) و DFA(2) في Q9
+    sim: null,
+    stepIdx: 0,
+    playing: false,
+    timer: null,
+    animId: null,
+    speed: 1,
+    hideResultUntilEnd: true
+  };
+
+  /* ======================= بناء القائمة الجانبية والفهرس ======================= */
+  function buildNav(filter = '') {
+    const nav = $('navList');
+    const toc = $('tocGrid');
+    nav.innerHTML = '';
+    if (!filter) toc.innerHTML = '';
+
+    const groups = {};
+    QS.forEach((q, idx) => {
+      if (filter && !(q.id + ' ' + q.title + ' ' + q.section).toLowerCase().includes(filter.toLowerCase())) return;
+      (groups[q.section] = groups[q.section] || []).push({ q, idx });
+    });
+
+    Object.entries(groups).forEach(([sec, items]) => {
+      const h = document.createElement('div');
+      h.className = 'nav-group-title';
+      h.textContent = sec;
+      nav.appendChild(h);
+
+      items.forEach(({ q, idx }) => {
+        const b = document.createElement('button');
+        b.className = 'nav-item' + (idx === state.qIndex ? ' active' : '');
+        b.innerHTML = `<span class="nav-qnum">${q.id}</span><span>${q.title}</span>`;
+        b.onclick = () => openQuestion(idx, 'theory');
+        nav.appendChild(b);
+      });
+
+      if (!filter) {
+        const card = document.createElement('div');
+        card.className = 'toc-card';
+        card.innerHTML = `<h4>${sec}</h4><div class="toc-pills"></div>`;
+        const pills = card.querySelector('.toc-pills');
+        items.forEach(({ q, idx }) => {
+          const p = document.createElement('button');
+          p.className = 'toc-pill';
+          p.textContent = q.id;
+          p.title = q.title;
+          p.onclick = () => openQuestion(idx, 'theory');
+          pills.appendChild(p);
+        });
+        toc.appendChild(card);
+      }
+    });
+  }
+
+  /* ======================= التنقل بين الواجهات ======================= */
+  function showCover() {
+    stopPlay();
+    state.qIndex = -1;
+    state.tab = 'cover';
+    document.body.classList.remove('exec-locked', 'presentation-mode');
+    $('coverView').style.display = 'block';
+    $('theoryView').style.display = 'none';
+    $('execView').style.display = 'none';
+    $('questionTabs').style.display = 'none';
+    $('topbarTitle').textContent = 'مشروع النظرية الاحتسابية — جامعة الموصل';
+    buildNav($('searchInput').value);
+  }
+
+  function openQuestion(idx, tab = 'theory') {
+    stopPlay();
+    state.qIndex = idx;
+    state.subAlt = false;
+    const q = QS[idx];
+    $('questionTabs').style.display = 'flex';
+    $('topbarTitle').textContent = `${q.id} — ${q.title}`;
+    $('prevQBtn').disabled = idx === 0;
+    $('nextQBtn').disabled = idx === QS.length - 1;
+    buildNav($('searchInput').value);
+    renderTheory(q);
+    switchTab(tab);
+  }
+
+  function switchTab(tab) {
+    stopPlay();
+    state.tab = tab;
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+    $('coverView').style.display = 'none';
+    if (tab === 'theory') {
+      document.body.classList.remove('exec-locked', 'presentation-mode');
+      $('theoryView').style.display = 'block';
+      $('execView').style.display = 'none';
+    } else {
+      document.body.classList.add('exec-locked');
+      $('theoryView').style.display = 'none';
+      $('execView').style.display = 'grid';
+      initExec(QS[state.qIndex], QS[state.qIndex].defaultInput);
+    }
+  }
+
+  /* ======================= بناء صفحة الحل النظري المشروح ======================= */
+  function renderMiniTape(str) {
+    return `<span class="mini-tape">${[...str].map(c => {
+      let cls = 'mini-cell';
+      if (c === 'X' || c === 'Y' || c === '*') cls += ' mark-xy';
+      else if (c === 'B' || c === 'Δ') cls += ' mark-b';
+      return `<span class="${cls}">${c}</span>`;
+    }).join('')}</span>`;
+  }
+
+  function renderTheory(q) {
+    let preHtml = '';
+    if (q.preSteps) {
+      preHtml = `<h4 class="theory-sec-title">🧩 التوضيح العملي المسبق على الشريط (قبل الدخول في الرسم)</h4>
+        <div class="pre-tape-box">${q.preSteps.map(p => `
+          <div class="pre-phase-title">${p.phase}</div>
+          ${p.rows.map(r => `<div class="pre-row"><span>${r.desc}</span>${renderMiniTape(r.tape)}</div>`).join('')}
+        `).join('')}</div>`;
+    }
+
+    const tableHtml = q.table ? `
+      <h4 class="theory-sec-title">📊 جدول الانتقالات / القواعد</h4>
+      <table class="data-table">
+        <thead><tr>${q.table.headers.map(h => `<th>${h}</th>`).join('')}</tr></thead>
+        <tbody>${q.table.rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody>
+      </table>` : '';
+
+    $('theoryView').innerHTML = `
+      <article class="theory-card">
+        <div class="q-header-row">
+          <span class="badge-q">${q.id}</span>
+          <span class="badge-src">${q.section} · ${q.src}</span>
+        </div>
+        <div class="q-prompt-box">${q.prompt}</div>
+        <div class="symbol-key">${q.key}</div>
+
+        <h4 class="theory-sec-title">📝 خطوات الحل النظري المشروحة قبل التطبيق</h4>
+        <div class="theory-steps">
+          ${q.theorySteps.map(s => `
+            <div class="t-step">
+              <div class="t-step-top">
+                <span class="t-step-num">${s.t}</span>
+                <span class="t-step-math">${s.m}</span>
+              </div>
+              <div class="t-step-exp">${s.e}</div>
+            </div>`).join('')}
+        </div>
+
+        ${preHtml}
+        ${tableHtml}
+
+        <div class="theory-footer">
+          <button class="btn-accent" id="goExecBtn">⚡ الانتقال إلى التنفيذ العملي التفاعلي ←</button>
+        </div>
+      </article>`;
+    $('goExecBtn').onclick = () => switchTab('exec');
+  }
+
+  /* ======================= محركات المحاكاة الحقيقية (تدعم أي كلمة مخصصة) ======================= */
+  function getActiveMachine(q) {
+    return (q.altMachine && state.subAlt) ? { ...q, ...q.altMachine } : q;
+  }
+
+  function simulate(q, rawInput) {
+    const input = rawInput.trim();
+    if (q.type === 're') return simRE(input);
+    if (q.type === 'grammar') return simGrammar(q, input);
+    if (q.type === 'dfa') return simDFA(getActiveMachine(q), input);
+    if (q.type === 'nfa') return simNFA(q, input);
+    if (q.type === 'moore') return simMoore(q, input);
+    if (q.type === 'mealy') return simMealy(q, input);
+    if (q.type === 'pda') return simPDA(q, input);
+    if (q.type === 'tm') return simTM(q, input);
+  }
+
+  function simRE(input) {
+    const r1 = /^(ab*c|d*)$/.test(input);
+    const r2 = /^(ab*c|d)*$/.test(input);
+    const chunks = [];
+    let rest = input;
+    while (rest.length) {
+      const m = rest.match(/^(ab*c|d)/);
+      if (!m) break;
+      chunks.push(m[0]);
+      rest = rest.slice(m[0].length);
+    }
+    const steps = [{
+      phase: 'البداية', rule: `w = "${input || 'ε'}"`, desc: 'فحص السلسلة على التعبيرين ab*c + d* و (ab*c + d)*',
+      node: 'start', edgeIdx: -1, tape: [...input], head: 0
+    }];
+    steps.push({
+      phase: 'فحص التعبير 1', rule: r1 ? 'MATCH ab*c+d*' : 'NO MATCH ab*c+d*',
+      desc: r1 ? 'السلسلة تطابق أحد الفرعين مباشرة (ab*c أو d*).' : 'السلسلة لا تطابق التعبير الأول لأنه يسمح باختيار فرع واحد فقط.',
+      node: 'expr1', edgeIdx: 0, tape: [...input], head: 0
+    });
+    let pos = 0;
+    chunks.forEach((ch, i) => {
+      steps.push({
+        phase: `مطابقة المقطع ${i + 1}`, rule: ch === 'd' ? 'd' : 'ab*c',
+        desc: `المقطع "${ch}" يطابق ${ch === 'd' ? 'الفرع d' : 'الفرع ab*c'} داخل النجمة الخارجية.`,
+        node: ch === 'd' ? 'branchD' : 'branchA', edgeIdx: ch === 'd' ? 2 : 1, tape: [...input], head: pos
+      });
+      pos += ch.length;
+    });
+    steps.push({
+      phase: 'النتيجة', rule: r2 ? '∈ L((ab*c+d)*)' : '∉ Both',
+      desc: r2 ? `اكتملت مطابقة كل المقاطع (${chunks.join(' · ')}) ← تنتمي للتعبير الثاني.` : `فشلت المطابقة عند "${rest}" ← لا تنتمي لأي من التعبيرين.`,
+      node: r2 ? 'accept' : 'reject', edgeIdx: r2 ? 3 : 4, tape: [...input], head: Math.max(0, pos - 1)
+    });
+    return { kind: 're', accepted: r2, label: r2 ? (r1 ? 'BELONGS TO BOTH ✓' : '∈ L((ab*c+d)*) ONLY ✓') : 'REJECTED ✗', steps };
+  }
+
+  function simGrammar(q, input) {
+    const k = q.grammarKind;
+    let accepted = false, derivs = [], trees = [];
+
+    if (k === '0A1_hash') {
+      const m = input.match(/^(0*)#(1*)$/);
+      if (m && m[1].length === m[2].length) {
+        accepted = true;
+        const n = m[1].length;
+        let cur = 'A'; derivs = [[cur]];
+        for (let i = 1; i <= n; i++) { cur = '0'.repeat(i) + 'A' + '1'.repeat(i); derivs[0].push(cur); }
+        derivs[0].push('0'.repeat(n) + 'B' + '1'.repeat(n));
+        derivs[0].push(input);
+        const mk = (d) => d === 0 ? { l: 'A', c: [{ l: 'B', c: [{ l: '#', t: 1 }] }] } : { l: 'A', c: [{ l: '0', t: 1 }, mk(d - 1), { l: '1', t: 1 }] };
+        trees = [mk(n)];
+      }
+    } else if (k === 'anbn') {
+      const m = input.match(/^(a*)(b*)$/);
+      if (m && m[1].length === m[2].length) {
+        accepted = true;
+        const n = m[1].length;
+        let cur = 'A'; derivs = [[cur]];
+        for (let i = 1; i <= n; i++) { cur = 'a'.repeat(i) + 'A' + 'b'.repeat(i); derivs[0].push(cur); }
+        derivs[0].push(input || 'ε');
+        const mk = (d) => d === 0 ? { l: 'A', c: [{ l: 'ε', t: 1 }] } : { l: 'A', c: [{ l: 'a', t: 1 }, mk(d - 1), { l: 'b', t: 1 }] };
+        trees = [mk(n)];
+      }
+    } else if (k === 'an_b_unambig' || k === 'ambig_aab') {
+      const m = input.match(/^(a+)b$/);
+      if (m) {
+        accepted = true;
+        const n = m[1].length;
+        const d1 = ['S', 'AB'];
+        for (let i = 1; i < n; i++) d1.push('A' + 'a'.repeat(i) + 'B');
+        d1.push('a'.repeat(n) + 'B', input);
+        derivs.push(d1);
+        const mkA = (cnt) => cnt === 1 ? { l: 'A', c: [{ l: 'a', t: 1 }] } : { l: 'A', c: [mkA(cnt - 1), { l: 'a', t: 1 }] };
+        trees.push({ l: 'S', c: [mkA(n), { l: 'B', c: [{ l: 'b', t: 1 }] }] });
+        if (k === 'ambig_aab' && n === 2) {
+          derivs.push(['S', 'aaB', 'aab']);
+          trees.push({ l: 'S', c: [{ l: 'a', t: 1 }, { l: 'a', t: 1 }, { l: 'B', c: [{ l: 'b', t: 1 }] }] });
+        }
+      }
+    } else if (k === 'ambig_ab') {
+      const na = [...input].filter(c => c === 'a').length;
+      const nb = [...input].filter(c => c === 'b').length;
+      if (/^[ab]*$/.test(input) && na === nb) {
+        accepted = true;
+        if (input === 'abab') {
+          derivs = [
+            ['S', 'aSbS', 'abS', 'abaSbS', 'ababS', 'abab'],
+            ['S', 'aSbS', 'abSaSbS', 'abaSbS', 'ababS', 'abab']
+          ];
+          trees = [
+            { l: 'S', c: [{ l: 'a', t: 1 }, { l: 'S', c: [{ l: 'ε', t: 1 }] }, { l: 'b', t: 1 }, { l: 'S', c: [{ l: 'a', t: 1 }, { l: 'S', c: [{ l: 'ε', t: 1 }] }, { l: 'b', t: 1 }, { l: 'S', c: [{ l: 'ε', t: 1 }] }] }] },
+            { l: 'S', c: [{ l: 'a', t: 1 }, { l: 'S', c: [{ l: 'b', t: 1 }, { l: 'S', c: [{ l: 'ε', t: 1 }] }, { l: 'a', t: 1 }, { l: 'S', c: [{ l: 'ε', t: 1 }] }] }, { l: 'b', t: 1 }, { l: 'S', c: [{ l: 'ε', t: 1 }] }] }
+          ];
+        } else {
+          // محلل عام لأي كلمة متوازنة من a و b
+          const parseBal = (s) => {
+            if (!s) return { l: 'S', c: [{ l: 'ε', t: 1 }] };
+            const first = s[0], opp = first === 'a' ? 'b' : 'a';
+            let bal = 0, split = -1;
+            for (let i = 0; i < s.length; i++) {
+              bal += (s[i] === first ? 1 : -1);
+              if (bal === 0) { split = i; break; }
+            }
+            return { l: 'S', c: [{ l: first, t: 1 }, parseBal(s.slice(1, split)), { l: opp, t: 1 }, parseBal(s.slice(split + 1))] };
+          };
+          trees = [parseBal(input)];
+          derivs = [['S', `aSbS / bSaS ... (متوازن: #a=${na}, #b=${nb})`, input || 'ε']];
+        }
+      }
+    } else if (k === 'ambig_aba') {
+      const m = input.match(/^(a*)(b*)(a*)$/);
+      if (m) {
+        accepted = true;
+        if (input === 'a') {
+          derivs = [
+            ['S', 'ABA', 'aABA', 'aBA', 'aA', 'a'],
+            ['S', 'ABA', 'BA', 'A', 'aA', 'a']
+          ];
+          trees = [
+            { l: 'S', c: [{ l: 'A', c: [{ l: 'a', t: 1 }, { l: 'A', c: [{ l: 'ε', t: 1 }] }] }, { l: 'B', c: [{ l: 'ε', t: 1 }] }, { l: 'A', c: [{ l: 'ε', t: 1 }] }] },
+            { l: 'S', c: [{ l: 'A', c: [{ l: 'ε', t: 1 }] }, { l: 'B', c: [{ l: 'ε', t: 1 }] }, { l: 'A', c: [{ l: 'a', t: 1 }, { l: 'A', c: [{ l: 'ε', t: 1 }] }] }] }
+          ];
+        } else {
+          const mkRep = (V, ch, n) => n === 0 ? { l: V, c: [{ l: 'ε', t: 1 }] } : { l: V, c: [{ l: ch, t: 1 }, mkRep(V, ch, n - 1)] };
+          trees = [{ l: 'S', c: [mkRep('A', 'a', m[1].length), mkRep('B', 'b', m[2].length), mkRep('A', 'a', m[3].length)] }];
+          derivs = [['S', 'ABA', `${m[1]}BA`, `${m[1]}${m[2]}A`, input || 'ε']];
+        }
+      }
+    }
+
+    const steps = [];
+    if (!accepted) {
+      steps.push({ phase: 'خطأ اشتقاق', rule: `${input} ∉ L(G)`, desc: 'لا يمكن اشتقاق هذه السلسلة من قواعد اللغة المعطاة.', form: input, treeReveal: 0 });
+    } else {
+      const d = derivs[0];
+      d.forEach((form, i) => {
+        steps.push({
+          phase: `خطوة الاشتقاق ${i}`,
+          rule: i === 0 ? 'Start' : `${d[i - 1]} ⇒ ${form}`,
+          desc: i === 0 ? 'نبدأ برمز البداية للقاعدة.' : (i === d.length - 1 ? (trees.length > 1 ? 'اكتمل الاشتقاق مع وجود شجرتين مختلفتين (قاعدة غامضة).' : 'اكتمل اشتقاق السلسلة بنجاح.') : `توسيع المتغير الأيسر للحصول على ${form}.`),
+          form, treeReveal: i + 1, totalReveal: d.length
+        });
+      });
+    }
+    return { kind: 'grammar', accepted, label: accepted ? (trees.length > 1 ? 'AMBIGUOUS (2 TREES) ✓' : 'DERIVED ✓') : 'NOT IN L(G) ✗', steps, trees, derivs };
+  }
+
+  function simDFA(q, input) {
+    let cur = q.start;
+    const steps = [{ phase: 'البداية', rule: `Start: ${cur}`, desc: `الآلة تبدأ عند الحالة ${cur}.`, node: cur, edgeIdx: -1, tape: [...input], head: 0 }];
+    let rejectedEarly = false;
+    for (let i = 0; i < input.length; i++) {
+      const ch = input[i];
+      const ei = q.edges.findIndex(e => e.from === cur && e.syms.includes(ch));
+      if (ei === -1) {
+        steps.push({ phase: `توقف عند ${ch}`, rule: `δ(${cur},${ch}) = Ø`, desc: `لا يوجد انتقال للحرف '${ch}' من الحالة ${cur}.`, node: cur, edgeIdx: -1, tape: [...input], head: i, err: true });
+        rejectedEarly = true;
+        break;
+      }
+      const next = q.edges[ei].to;
+      steps.push({ phase: `قراءة الحرف ${i + 1}`, rule: `${cur} --(${ch})--> ${next}`, desc: `قرأنا '${ch}' فانتقل المؤشر من ${cur} إلى ${next}.`, node: next, edgeIdx: ei, tape: [...input], head: i + 1 });
+      cur = next;
+    }
+    const accepted = !rejectedEarly && q.finals.includes(cur);
+    return { kind: 'graph', machine: q, accepted, label: accepted ? `ACCEPTED (${cur}) ✓` : `REJECTED (${cur}) ✗`, steps };
+  }
+
+  function simNFA(q, input) {
+    // BFS لإيجاد مسار قبول إن وُجد وإلا نأخذ أطول مسار
+    const queue = [{ node: q.start, i: 0, path: [{ phase: 'البداية', rule: `Start: ${q.start}`, desc: `البداية في ${q.start}.`, node: q.start, edgeIdx: -1, tape: [...input], head: 0 }] }];
+    let best = queue[0].path, accepted = false;
+    while (queue.length) {
+      const cur = queue.shift();
+      if (cur.i === input.length) {
+        if (q.finals.includes(cur.node)) { best = cur.path; accepted = true; break; }
+        if (cur.path.length > best.length) best = cur.path;
+        continue;
+      }
+      const ch = input[cur.i];
+      const matches = q.edges.map((e, ei) => ({ e, ei })).filter(({ e }) => e.from === cur.node && e.syms.includes(ch));
+      if (!matches.length && cur.path.length > best.length) best = cur.path;
+      matches.forEach(({ e, ei }) => {
+        const step = { phase: `قراءة الحرف ${cur.i + 1}`, rule: `${cur.node} --(${ch})--> ${e.to}`, desc: `مسار NFA: قراءة '${ch}' والانتقال إلى ${e.to}.`, node: e.to, edgeIdx: ei, tape: [...input], head: cur.i + 1 };
+        queue.push({ node: e.to, i: cur.i + 1, path: [...cur.path, step] });
+      });
+    }
+    const last = best[best.length - 1].node;
+    return { kind: 'graph', machine: q, accepted, label: accepted ? `ACCEPTED (${last}) ✓` : `REJECTED (${last}) ✗`, steps: best };
+  }
+
+  function simMoore(q, input) {
+    let cur = q.start, out = q.outputs[cur];
+    const steps = [{ phase: 'البداية', rule: `${cur} / Out=${out}`, desc: `خرج الحالة الابتدائية ${cur} هو ${out}.`, node: cur, edgeIdx: -1, tape: [...input], head: 0, output: out }];
+    let err = false;
+    for (let i = 0; i < input.length; i++) {
+      const ch = input[i];
+      const ei = q.edges.findIndex(e => e.from === cur && e.syms.includes(ch));
+      if (ei === -1) {
+        steps.push({ phase: 'رمز غير صالح', rule: `Invalid '${ch}'`, desc: `الرمز '${ch}' خارج أبجدية الآلة.`, node: cur, edgeIdx: -1, tape: [...input], head: i, output: out, err: true });
+        err = true; break;
+      }
+      cur = q.edges[ei].to;
+      out += q.outputs[cur];
+      steps.push({ phase: `الخطوة ${i + 1}`, rule: `--(${ch})--> ${cur}/${q.outputs[cur]}`, desc: `قرأنا '${ch}'، انتقلنا إلى ${cur} وخرج الرمز ${q.outputs[cur]}.`, node: cur, edgeIdx: ei, tape: [...input], head: i + 1, output: out });
+    }
+    return { kind: 'graph', machine: q, accepted: !err, label: err ? 'INVALID INPUT ✗' : `OUTPUT: ${out} ✓`, steps };
+  }
+
+  function simMealy(q, input) {
+    let cur = q.start, out = '';
+    const steps = [{ phase: 'البداية', rule: `Start: ${cur}`, desc: `البداية في ${cur} (لا يوجد خرج قبل قراءة أول رمز).`, node: cur, edgeIdx: -1, tape: [...input], head: 0, output: '' }];
+    let err = false;
+    for (let i = 0; i < input.length; i++) {
+      const ch = input[i];
+      const ei = q.edges.findIndex(e => e.from === cur && e.syms.includes(ch));
+      if (ei === -1) {
+        steps.push({ phase: 'رمز غير صالح', rule: `Invalid '${ch}'`, desc: `الرمز '${ch}' خارج أبجدية الآلة.`, node: cur, edgeIdx: -1, tape: [...input], head: i, output: out, err: true });
+        err = true; break;
+      }
+      const edge = q.edges[ei];
+      cur = edge.to; out += edge.out;
+      steps.push({ phase: `الخطوة ${i + 1}`, rule: `--(${ch}/${edge.out})--> ${cur}`, desc: `قرأنا '${ch}' فطُبع الخرج '${edge.out}' وانتقلنا إلى ${cur}.`, node: cur, edgeIdx: ei, tape: [...input], head: i + 1, output: out });
+    }
+    return { kind: 'graph', machine: q, accepted: !err, label: err ? 'INVALID INPUT ✗' : `OUTPUT: ${out || 'ε'} ✓`, steps };
+  }
+
+  function simPDA(q, input) {
+    // محرك BFS حقيقي للمكدس مع دعم انتقالات ε
+    const initStep = {
+      phase: 'البداية', rule: `(${q.start}, ${input || 'ε'}, z0)`,
+      desc: `البداية في ${q.start} والمكدس يحتوي على رمز القاع z0.`,
+      node: q.start, edgeIdx: -1, tape: [...input], head: 0, stack: ['z0']
+    };
+    const queue = [{ node: q.start, i: 0, stack: ['z0'], path: [initStep] }];
+    const seen = new Set();
+    let best = [initStep], accepted = false, guard = 0;
+
+    while (queue.length && guard++ < 800) {
+      const cur = queue.shift();
+      const key = `${cur.node}|${cur.i}|${cur.stack.join(',')}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      if (cur.i === input.length && q.finals.includes(cur.node)) {
+        best = cur.path; accepted = true; break;
+      }
+      if (cur.path.length > best.length) best = cur.path;
+
+      const top = cur.stack[cur.stack.length - 1];
+      q.edges.forEach((e, ei) => {
+        if (e.from !== cur.node) return;
+        e.rules.forEach(r => {
+          const isEps = r.in === 'ε';
+          if (r.top !== top) return;
+          if (!isEps && (cur.i >= input.length || input[cur.i] !== r.in)) return;
+          const nextStack = cur.stack.slice(0, -1);
+          if (r.push !== 'ε') {
+            // تقسيم رموز الدفع (z0 يبقى رمزاً واحداً)
+            const toks = r.push.match(/z0|./g) || [];
+            for (let k = toks.length - 1; k >= 0; k--) nextStack.push(toks[k]);
+          }
+          const ni = isEps ? cur.i : cur.i + 1;
+          const rem = input.slice(ni) || 'ε';
+          const stStr = [...nextStack].reverse().join('');
+          const actionTxt = r.push === 'ε' ? `سحب (Pop) ${r.top}` : (r.push === r.top ? `إبقاء ${r.top}` : `دفع (Push) ${r.push}`);
+          const step = {
+            phase: isEps ? 'انتقال ε للقبول' : `قراءة '${r.in}'`,
+            rule: `${r.in}/${r.top}/${r.push}  ⊢ (${e.to}, ${rem}, ${stStr})`,
+            desc: `${actionTxt} في المكدس والانتقال من ${cur.node} إلى ${e.to}.`,
+            node: e.to, edgeIdx: ei, tape: [...input], head: ni, stack: nextStack
+          };
+          queue.push({ node: e.to, i: ni, stack: nextStack, path: [...cur.path, step] });
+        });
+      });
+    }
+    return { kind: 'graph', machine: q, isPDA: true, accepted, label: accepted ? 'ACCEPTED ✓' : 'REJECTED ✗', steps: best };
+  }
+
+  function simTM(q, input) {
+    let tapeStr = input;
+    if (q.wrapLeft && !tapeStr.startsWith(q.wrapLeft)) tapeStr = q.wrapLeft + tapeStr;
+    if (q.wrapRight && !tapeStr.endsWith(q.wrapRight)) tapeStr = tapeStr + q.wrapRight;
+    const tape = [...tapeStr];
+    let head = q.startHead;
+    let cur = q.start;
+
+    const phaseLabel = (st) => {
+      if (q.id !== 'Q27') return `الحالة ${st}`;
+      if (['Q0','Q1','Q2','Q3'].includes(st)) return 'المرحلة 1: إيجاد المنتصف';
+      if (st === 'Q4') return 'المرحلة 2: إرجاع اليسار لأرقام';
+      return 'المرحلة 3: المطابقة ومسح اليمين لـ B';
+    };
+
+    const steps = [{
+      phase: phaseLabel(cur), rule: `Start: ${cur}`,
+      desc: `يبدأ رأس القراءة عند الخانة رقم ${head + 1} (${tape[head]}) في الحالة ${cur}.`,
+      node: cur, edgeIdx: -1, tape: [...tape], head
+    }];
+
+    let haltedAccept = false, count = 0;
+    while (count++ < 900) {
+      if (q.finals.includes(cur)) { haltedAccept = true; break; }
+      const sym = tape[head] ?? (q.wrapRight || 'B');
+      let found = null;
+      for (let ei = 0; ei < q.edges.length; ei++) {
+        const e = q.edges[ei];
+        if (e.from !== cur) continue;
+        const r = e.rules.find(x => x.r === sym);
+        if (r) { found = { e, ei, r }; break; }
+      }
+      if (!found) {
+        steps.push({
+          phase: 'توقف ورفض', rule: `No move (${cur}, ${sym})`,
+          desc: `لا يوجد انتقال للرمز '${sym}' في الحالة ${cur} ← الكلمة مرفوضة.`,
+          node: cur, edgeIdx: -1, tape: [...tape], head, err: true
+        });
+        break;
+      }
+      const { e, ei, r } = found;
+      tape[head] = r.w;
+      head += (r.d === 'R' ? 1 : -1);
+      if (head < 0) { tape.unshift(q.wrapLeft || 'B'); head = 0; }
+      if (head >= tape.length) tape.push(q.wrapRight || 'B');
+      cur = e.to;
+      const moveAr = r.d === 'R' ? 'يميناً' : 'يساراً';
+      const writeAr = r.r === r.w ? `إبقاء '${r.w}'` : `تغيير '${r.r}' إلى '${r.w}'`;
+      steps.push({
+        phase: phaseLabel(cur),
+        rule: `${e.from}→${cur}: (${r.r}, ${r.w}/${r.d})`,
+        desc: `${writeAr} والتحرك ${moveAr} إلى الحالة ${cur}.`,
+        node: cur, edgeIdx: ei, tape: [...tape], head
+      });
+      if (q.finals.includes(cur)) { haltedAccept = true; break; }
+    }
+    return { kind: 'graph', machine: q, isTM: true, accepted: haltedAccept, label: haltedAccept ? `ACCEPTED (${cur}) ✓` : `REJECTED (${cur}) ✗`, steps };
+  }
+
+  /* ======================= رسم SVG الهندسي التفاعلي ======================= */
+  function drawGraphSVG(m) {
+    const svg = $('diagramSvg');
+    svg.setAttribute('viewBox', m.viewBox || '0 0 700 350');
+    const ns = 'http://www.w3.org/2000/svg';
+    const el = (tag, attrs = {}) => {
+      const node = document.createElementNS(ns, tag);
+      Object.entries(attrs).forEach(([k, v]) => node.setAttribute(k, v));
+      return node;
+    };
+    svg.innerHTML = '';
+
+    // تعريف رؤوس الأسهم (عادي + أحمر + أخضر)
+    const defs = el('defs');
+    [['arr-def', '#47627d'], ['arr-red', '#DC2626'], ['arr-grn', '#16A34A']].forEach(([id, col]) => {
+      const mk = el('marker', { id, viewBox: '0 0 10 10', refX: 8.5, refY: 5, markerWidth: 7, markerHeight: 7, orient: 'auto' });
+      mk.appendChild(el('path', { d: 'M0,1 L9,5 L0,9 z', fill: col }));
+      defs.appendChild(mk);
+    });
+    svg.appendChild(defs);
+
+    const nodeMap = Object.fromEntries(m.nodes.map(n => [n.id, n]));
+    const edgesG = el('g', { id: 'edgesLayer' });
+    const nodesG = el('g', { id: 'nodesLayer' });
+    svg.appendChild(edgesG);
+    svg.appendChild(nodesG);
+
+    // رسم الأسهم
+    m.edges.forEach((e, idx) => {
+      const a = nodeMap[e.from], b = nodeMap[e.to];
+      const rxA = a.rx || 24, ryA = 24, rxB = b.rx || 24, ryB = 24;
+      let d = '', lx = 0, ly = 0;
+
+      if (e.from === e.to) {
+        const dir = e.loop || 'top';
+        if (dir === 'top') {
+          d = `M ${a.x - 12} ${a.y - ryA + 2} C ${a.x - 36} ${a.y - 76}, ${a.x + 36} ${a.y - 76}, ${a.x + 12} ${a.y - ryA + 2}`;
+          lx = a.x; ly = a.y - 68;
+        } else if (dir === 'bottom') {
+          d = `M ${a.x - 12} ${a.y + ryA - 2} C ${a.x - 36} ${a.y + 76}, ${a.x + 36} ${a.y + 76}, ${a.x + 12} ${a.y + ryA - 2}`;
+          lx = a.x; ly = a.y + 68;
+        } else if (dir === 'left') {
+          d = `M ${a.x - rxA + 2} ${a.y - 12} C ${a.x - 84} ${a.y - 40}, ${a.x - 84} ${a.y + 40}, ${a.x - rxA + 2} ${a.y + 12}`;
+          lx = a.x - 84; ly = a.y;
+        } else {
+          d = `M ${a.x + rxA - 2} ${a.y - 12} C ${a.x + 84} ${a.y - 40}, ${a.x + 84} ${a.y + 40}, ${a.x + rxA - 2} ${a.y + 12}`;
+          lx = a.x + 84; ly = a.y;
+        }
+      } else {
+        const dx = b.x - a.x, dy = b.y - a.y, dist = Math.hypot(dx, dy) || 1;
+        const ux = dx / dist, uy = dy / dist;
+        const sx = a.x + ux * (rxA + 2), sy = a.y + uy * (ryA + 2);
+        const ex = b.x - ux * (rxB + 6), ey = b.y - uy * (ryB + 6);
+        const c = e.curve || 0;
+        const mx = (sx + ex) / 2 - uy * c, my = (sy + ey) / 2 + ux * c;
+        d = c ? `M ${sx} ${sy} Q ${mx} ${my} ${ex} ${ey}` : `M ${sx} ${sy} L ${ex} ${ey}`;
+        lx = (sx + 2 * mx + ex) / 4; ly = (sy + 2 * my + ey) / 4 - (c === 0 ? 11 : 0);
+      }
+
+      const path = el('path', { d, class: 'edge-path', id: `edge-${idx}`, 'marker-end': 'url(#arr-def)' });
+      edgesG.appendChild(path);
+
+      // خلفية بيضاء صغيرة خلف نص التسمية لمنع التداخل
+      const w = Math.max(22, e.label.length * 6.8 + 10);
+      edgesG.appendChild(el('rect', { x: lx - w / 2, y: ly - 9, width: w, height: 18, class: 'edge-lbl-bg' }));
+      const txt = el('text', { x: lx, y: ly, class: 'edge-lbl' });
+      txt.textContent = e.label;
+      edgesG.appendChild(txt);
+    });
+
+    // سهم البداية
+    const st = nodeMap[m.start];
+    if (st) {
+      const rx = st.rx || 24;
+      nodesG.appendChild(el('path', {
+        d: `M ${st.x - rx - 38} ${st.y} L ${st.x - rx - 5} ${st.y}`,
+        stroke: '#1E3A5F', 'stroke-width': 2.5, 'marker-end': 'url(#arr-def)'
+      }));
+    }
+
+    // رسم الحالات
+    m.nodes.forEach(n => {
+      const g = el('g', { class: 'node-group', id: `node-${n.id.replace(/[^a-zA-Z0-9]/g, '_')}` });
+      const rx = n.rx || 24, ry = 24;
+      g.appendChild(el('ellipse', { cx: n.x, cy: n.y, rx, ry, class: 'node-shape' }));
+      if (n.final) g.appendChild(el('ellipse', { cx: n.x, cy: n.y, rx: rx - 4.5, ry: ry - 4.5, class: 'node-inner' }));
+      const t = el('text', { x: n.x, y: n.y, class: 'node-label' });
+      t.textContent = n.label || n.id;
+      g.appendChild(t);
+      nodesG.appendChild(g);
+    });
+
+    // النقطة الحمراء المتحركة
+    svg.appendChild(el('circle', { id: 'movingDot', r: 6.5, cx: -50, cy: -50, class: 'moving-dot' }));
+  }
+
+  /* رسم شجرة/شجرتين للأسئلة النحوية Q2, Q3, Q15–Q18 */
+  function drawTreesSVG(sim, revealRatio) {
+    const svg = $('diagramSvg');
+    const ns = 'http://www.w3.org/2000/svg';
+    const el = (t, a = {}) => { const n = document.createElementNS(ns, t); Object.entries(a).forEach(([k, v]) => n.setAttribute(k, v)); return n; };
+    svg.innerHTML = '';
+    if (!sim.trees.length) {
+      svg.setAttribute('viewBox', '0 0 600 260');
+      const t = el('text', { x: 300, y: 130, 'text-anchor': 'middle', fill: '#DC2626', 'font-size': 18, 'font-weight': 700 });
+      t.textContent = 'لا توجد شجرة اشتقاق — السلسلة لا تنتمي للغة ✗';
+      svg.appendChild(t);
+      return;
+    }
+    const dual = sim.trees.length > 1;
+    svg.setAttribute('viewBox', dual ? '0 0 820 380' : '0 0 640 380');
+    const done = state.stepIdx === sim.steps.length - 1;
+
+    sim.trees.forEach((root, ti) => {
+      const offsetX = dual ? (ti === 0 ? 15 : 420) : 20;
+      const width = dual ? 380 : 600;
+      if (dual) {
+        const cap = el('text', { x: offsetX + width / 2, y: 22, 'text-anchor': 'middle', fill: '#1E3A5F', 'font-size': 13, 'font-weight': 700 });
+        cap.textContent = `Parse Tree (${ti + 1})`;
+        svg.appendChild(cap);
+      }
+      const nodes = [], edges = [];
+      let leafX = 0;
+      const countLeaves = (n) => (!n.c || !n.c.length) ? 1 : n.c.reduce((s, ch) => s + countLeaves(ch), 0);
+      const totalLeaves = countLeaves(root);
+      const layout = (n, depth) => {
+        const y = 55 + depth * 56;
+        if (!n.c || !n.c.length) {
+          const x = offsetX + ((leafX++ + 0.5) / totalLeaves) * width;
+          const obj = { l: n.l, t: n.t, x, y }; nodes.push(obj); return obj;
+        }
+        const kids = n.c.map(ch => layout(ch, depth + 1));
+        const x = (kids[0].x + kids[kids.length - 1].x) / 2;
+        const obj = { l: n.l, t: n.t, x, y }; nodes.push(obj);
+        kids.forEach(k => edges.push({ p: obj, c: k }));
+        return obj;
+      };
+      layout(root, 0);
+      const showN = Math.max(1, Math.ceil(nodes.length * revealRatio));
+      edges.slice(0, showN).forEach((eg, idx) => {
+        const cls = done ? 'edge-path glow-accept' : (idx === showN - 2 ? 'edge-path active-red' : 'edge-path');
+        svg.appendChild(el('line', { x1: eg.p.x, y1: eg.p.y, x2: eg.c.x, y2: eg.c.y, class: cls }));
+      });
+      nodes.slice(0, showN).forEach((nd, idx) => {
+        const g = el('g', { class: 'node-group' + (done ? ' final-accept' : (idx === showN - 1 ? ' current' : '')) });
+        if (nd.t) g.appendChild(el('rect', { x: nd.x - 14, y: nd.y - 13, width: 28, height: 26, rx: 6, class: 'node-shape' }));
+        else g.appendChild(el('circle', { cx: nd.x, cy: nd.y, r: 16, class: 'node-shape' }));
+        const tx = el('text', { x: nd.x, y: nd.y, class: 'node-label' });
+        tx.textContent = nd.l;
+        g.appendChild(tx);
+        svg.appendChild(g);
+      });
+    });
+  }
+
+  /* رسم مخطط مطابقة Q1 */
+  function drawRESVG() {
+    const m = {
+      viewBox: '0 0 700 320', start: 'start',
+      nodes: [
+        { id: 'start', label: 'Input', x: 95, y: 160, rx: 36 },
+        { id: 'expr1', label: 'ab*c+d*', x: 260, y: 75, rx: 46 },
+        { id: 'branchA', label: 'ab*c', x: 320, y: 180, rx: 38 },
+        { id: 'branchD', label: 'd', x: 320, y: 265, rx: 30 },
+        { id: 'accept', label: '∈ L2', x: 565, y: 175, rx: 38, final: true },
+        { id: 'reject', label: '∉ L', x: 565, y: 265, rx: 34 }
+      ],
+      edges: [
+        { from: 'start', to: 'expr1', label: 'Test L1' },
+        { from: 'start', to: 'branchA', label: 'chunk ab*c' },
+        { from: 'start', to: 'branchD', label: 'chunk d' },
+        { from: 'branchA', to: 'accept', label: 'match ✓' },
+        { from: 'branchD', to: 'reject', label: 'fail ✗' }
+      ]
+    };
+    drawGraphSVG(m);
+  }
+
+  /* ======================= تحريك الخط الأحمر والمؤشر على المسار ======================= */
+  function animateRedEdge(edgeIdx) {
+    if (state.animId) cancelAnimationFrame(state.animId);
+    const dot = $('movingDot');
+    if (edgeIdx < 0 || !dot) { if (dot) { dot.setAttribute('cx', -50); dot.setAttribute('cy', -50); } return; }
+    const path = $(`edge-${edgeIdx}`);
+    if (!path) return;
+    const len = path.getTotalLength();
+    path.classList.add('active-red');
+    path.setAttribute('marker-end', 'url(#arr-red)');
+    path.style.strokeDasharray = `${len}`;
+    path.style.strokeDashoffset = `${len}`;
+
+    const duration = Math.max(220, 620 / state.speed);
+    const t0 = performance.now();
+    const tick = (now) => {
+      const p = Math.min(1, (now - t0) / duration);
+      path.style.strokeDashoffset = `${len * (1 - p)}`;
+      const pt = path.getPointAtLength(len * p);
+      dot.setAttribute('cx', pt.x);
+      dot.setAttribute('cy', pt.y);
+      if (p < 1) state.animId = requestAnimationFrame(tick);
+      else { path.style.strokeDasharray = ''; path.style.strokeDashoffset = ''; }
+    };
+    state.animId = requestAnimationFrame(tick);
+  }
+
+  /* ======================= تهيئة وتحديث شاشة التنفيذ العملي ======================= */
+  function initExec(q, inputStr) {
+    stopPlay();
+    $('execQBadge').textContent = q.id;
+    $('execQTitle').textContent = q.title;
+    $('customInput').value = inputStr;
+
+    // شارة تقسيم الكلمة لقسمين في الأسئلة المعكوسة والمكررة
+    const splitB = $('wordSplitBadge');
+    if (q.splitMode === 'half' && inputStr.length >= 2) {
+      const mid = Math.floor(inputStr.length / 2);
+      splitB.textContent = `${inputStr.slice(0, mid)} | ${inputStr.slice(mid)}`;
+      splitB.style.display = 'inline-block';
+    } else splitB.style.display = 'none';
+
+    // أزرار الأمثلة الجاهزة + زر تبديل DFA(2) في Q9
+    const pr = $('presetsRow');
+    pr.innerHTML = '';
+    q.presets.forEach(p => {
+      const clean = p.replace(/\s*\(DFA2\)/, '');
+      const isAlt = p.includes('(DFA2)');
+      const b = document.createElement('button');
+      b.className = 'preset-btn' + (clean === inputStr && isAlt === state.subAlt ? ' active' : '');
+      b.textContent = p;
+      b.onclick = () => { state.subAlt = isAlt; initExec(q, clean); };
+      pr.appendChild(b);
+    });
+
+    state.sim = simulate(q, inputStr);
+    state.stepIdx = 0;
+
+    if (state.sim.kind === 'graph') drawGraphSVG(state.sim.machine);
+    else if (state.sim.kind === 're') drawRESVG();
+
+    // بناء قائمة الخطوات الداخلية
+    const list = $('stepsList');
+    list.innerHTML = '';
+    state.sim.steps.forEach((s, i) => {
+      const row = document.createElement('div');
+      row.className = 'step-row';
+      row.id = `srow-${i}`;
+      row.innerHTML = `<span>${i}. ${s.phase}</span><span class="step-row-code">${s.rule}</span>`;
+      row.onclick = () => { stopPlay(); state.stepIdx = i; renderStep(true); };
+      list.appendChild(row);
+    });
+
+    renderStep(false);
+  }
+
+  function renderStep(animateEdge = true) {
+    const sim = state.sim;
+    if (!sim) return;
+    const i = state.stepIdx;
+    const s = sim.steps[i];
+    const isLast = i === sim.steps.length - 1;
+
+    // 1. بطاقة الخطوة النشطة المثبتة
+    const asc = $('activeStepCard');
+    asc.classList.toggle('is-reject', Boolean(s.err) || (isLast && !sim.accepted));
+    $('ascPhase').textContent = `${s.phase} (${i} / ${sim.steps.length - 1})`;
+    $('ascRule').textContent = s.rule;
+    $('ascDesc').textContent = s.desc;
+    $('stepCounter').textContent = `${i} / ${sim.steps.length - 1}`;
+
+    // 2. إظهار النتيجة فقط عند الانتهاء (أو عند تفعيل الإظهار المسبق)
+    const rp = $('resultPill');
+    if (isLast || !state.hideResultUntilEnd) {
+      rp.style.display = 'inline-block';
+      rp.className = 'result-pill ' + (sim.accepted ? 'acc' : 'rej');
+      rp.textContent = sim.label;
+    } else rp.style.display = 'none';
+
+    // 3. تحديث قائمة الخطوات بالتمرير الداخلي فقط (لا يحرك الصفحة أبداً!)
+    const list = $('stepsList');
+    for (let k = 0; k < sim.steps.length; k++) {
+      const r = $(`srow-${k}`);
+      if (!r) continue;
+      r.classList.toggle('active', k === i);
+      r.classList.toggle('done', k < i);
+    }
+    const activeRow = $(`srow-${i}`);
+    if (activeRow) {
+      const targetTop = activeRow.offsetTop - list.clientHeight / 2 + activeRow.clientHeight / 2;
+      list.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+    }
+
+    // 4. تحديث لوحة الذاكرة / المكدس / الشريط
+    renderMemory(sim, s);
+
+    // 5. تحديث الرسم التفاعلي (الخط الأحمر + توهج الانتهاء)
+    if (sim.kind === 'grammar') {
+      drawTreesSVG(sim, (s.treeReveal || 1) / (s.totalReveal || 1));
+      return;
+    }
+
+    document.querySelectorAll('.node-group').forEach(g => g.classList.remove('current', 'final-accept', 'final-reject'));
+    document.querySelectorAll('.edge-path').forEach(p => {
+      p.classList.remove('active-red', 'glow-accept', 'glow-reject');
+      p.setAttribute('marker-end', 'url(#arr-def)');
+    });
+
+    const curNodeEl = s.node ? $(`node-${s.node.replace(/[^a-zA-Z0-9]/g, '_')}`) : null;
+    if (isLast) {
+      // توهج المسار المسلوك والدائرة النهائية عند الانتهاء
+      const visitedEdges = new Set(sim.steps.map(x => x.edgeIdx).filter(x => x >= 0));
+      visitedEdges.forEach(ei => {
+        const ep = $(`edge-${ei}`);
+        if (ep) {
+          ep.classList.add(sim.accepted ? 'glow-accept' : 'glow-reject');
+          ep.setAttribute('marker-end', sim.accepted ? 'url(#arr-grn)' : 'url(#arr-red)');
+        }
+      });
+      if (curNodeEl) curNodeEl.classList.add(sim.accepted ? 'final-accept' : 'final-reject');
+      if (animateEdge && s.edgeIdx >= 0) animateRedEdge(s.edgeIdx);
+    } else {
+      if (curNodeEl) curNodeEl.classList.add('current');
+      if (animateEdge) animateRedEdge(s.edgeIdx);
+    }
+  }
+
+  function renderMemory(sim, s) {
+    const body = $('memoryBody');
+    const title = $('memoryTitle');
+
+    if (sim.isPDA) {
+      title.textContent = 'المكدس الحي (Stack) + الشريط';
+      const st = s.stack || ['z0'];
+      const tapeHtml = (s.tape || []).map((c, idx) =>
+        `<span class="tape-cell ${idx === s.head ? 'head' : (idx < s.head ? 'done-char' : '')}">${c}</span>`
+      ).join('');
+      body.innerHTML = `
+        <div class="pda-mem-wrap">
+          <div class="stack-tower">${st.map((item, idx) => `<div class="stack-item ${idx === st.length - 1 ? 'top' : ''}">${item}${idx === st.length - 1 ? ' ←' : ''}</div>`).join('')}</div>
+          <div class="pda-side-info">
+            <div style="margin-bottom:6px;font-weight:700;color:#1E3A5F;">Input Tape:</div>
+            <div class="tape-strip">${tapeHtml || '<span class="tape-cell">ε</span>'}</div>
+          </div>
+        </div>`;
+      return;
+    }
+
+    if (sim.kind === 'grammar') {
+      title.textContent = 'الصيغة الجملية النشطة (Derivation Stack)';
+      body.innerHTML = `<div class="tape-strip">${[...(s.form || 'ε')].map(c => `<span class="tape-cell ${/[A-Z]/.test(c) ? 'head' : ''}">${c}</span>`).join('')}</div>`;
+      return;
+    }
+
+    title.textContent = sim.isTM ? 'شريط آلة تورنغ (TM Tape)' : (s.output !== undefined ? 'شريط الدخل والخرج (Input & Output)' : 'شريط القراءة (Input Tape)');
+    const cells = (s.tape || []).map((c, idx) => {
+      let cls = 'tape-cell';
+      if (idx === s.head) cls += ' head';
+      else if (sim.isTM && (c === 'X' || c === 'Y' || c === '*')) cls += ' mark-xy';
+      else if (sim.isTM && (c === 'B' || c === 'Δ')) cls += ' mark-b';
+      else if (!sim.isTM && idx < s.head) cls += ' done-char';
+      return `<div class="tape-slot"><div class="${cls}">${c}</div><div class="tape-head-ptr">${idx === s.head ? '↑' : ''}</div></div>`;
+    }).join('');
+    const outHtml = s.output !== undefined ? `<div style="margin-top:4px;direction:ltr;font-family:var(--font-mono);font-size:12.5px;font-weight:700;color:#166534;">Output: ${s.output || '—'}</div>` : '';
+    body.innerHTML = `<div class="tape-strip">${cells || '<span class="tape-cell">ε</span>'}</div>${outHtml}`;
+  }
+
+  /* ======================= التشغيل التلقائي وأزرار التحكم ======================= */
+  function startPlay() {
+    if (!state.sim) return;
+    if (state.stepIdx >= state.sim.steps.length - 1) state.stepIdx = 0;
+    state.playing = true;
+    $('playPauseBtn').textContent = '⏸ إيقاف';
+    const loop = () => {
+      if (!state.playing) return;
+      if (state.stepIdx < state.sim.steps.length - 1) {
+        state.stepIdx++;
+        renderStep(true);
+        state.timer = setTimeout(loop, Math.max(300, 950 / state.speed));
+      } else stopPlay();
+    };
+    state.timer = setTimeout(loop, Math.max(300, 900 / state.speed));
+  }
+
+  function stopPlay() {
+    state.playing = false;
+    clearTimeout(state.timer);
+    if ($('playPauseBtn')) $('playPauseBtn').textContent = '▶ تشغيل';
+  }
+
+  /* ======================= ربط الأحداث ======================= */
+  $('homeBtn').onclick = showCover;
+  $('startQ1Btn').onclick = () => openQuestion(0, 'theory');
+  $('jumpQ27Btn').onclick = () => openQuestion(QS.findIndex(q => q.id === 'Q27'), 'exec');
+  $('toggleSidebarBtn').onclick = () => $('sidebar').classList.toggle('collapsed');
+  $('searchInput').oninput = (e) => buildNav(e.target.value);
+  $('prevQBtn').onclick = () => state.qIndex > 0 && openQuestion(state.qIndex - 1, state.tab);
+  $('nextQBtn').onclick = () => state.qIndex < QS.length - 1 && openQuestion(state.qIndex + 1, state.tab);
+  document.querySelectorAll('.tab-btn').forEach(b => b.onclick = () => switchTab(b.dataset.tab));
+
+  $('runCustomBtn').onclick = () => initExec(QS[state.qIndex], $('customInput').value);
+  $('customInput').onkeydown = (e) => { if (e.key === 'Enter') initExec(QS[state.qIndex], $('customInput').value); };
+  $('playPauseBtn').onclick = () => state.playing ? stopPlay() : startPlay();
+  $('nextStepBtn').onclick = () => { stopPlay(); if (state.stepIdx < state.sim.steps.length - 1) { state.stepIdx++; renderStep(true); } };
+  $('prevStepBtn').onclick = () => { stopPlay(); if (state.stepIdx > 0) { state.stepIdx--; renderStep(false); } };
+  $('resetBtn').onclick = () => { stopPlay(); state.stepIdx = 0; renderStep(false); };
+  $('speedSlider').oninput = (e) => { state.speed = parseFloat(e.target.value); $('speedVal').textContent = `${state.speed.toFixed(2)}x`; };
+  $('toggleRevealBtn').onclick = () => {
+    state.hideResultUntilEnd = !state.hideResultUntilEnd;
+    $('toggleRevealBtn').textContent = state.hideResultUntilEnd ? '👁 إخفاء النتيجة' : '👁 النتيجة ظاهرة';
+    renderStep(false);
+  };
+  $('presentBtn').onclick = () => {
+    document.body.classList.toggle('presentation-mode');
+    $('presentBtn').textContent = document.body.classList.contains('presentation-mode') ? '✕ إنهاء العرض' : '⛶ وضع العرض';
+  };
+
+  window.addEventListener('keydown', (e) => {
+    if (state.tab !== 'exec' || document.activeElement === $('customInput')) return;
+    if (e.code === 'Space' || e.key === 'ArrowRight') { e.preventDefault(); $('nextStepBtn').click(); }
+    else if (e.key === 'ArrowLeft') { e.preventDefault(); $('prevStepBtn').click(); }
+    else if (e.key === 'Escape') document.body.classList.remove('presentation-mode');
+  });
+
+  buildNav();
+})();
